@@ -5,6 +5,9 @@ import getpass
 import json
 import os
 import sys
+import uuid
+import webbrowser
+from pathlib import Path
 
 import requests
 
@@ -51,6 +54,35 @@ def _env_float(name):
 def _running_non_interactively():
     """GitHub Actions 等无终端环境不能等待 input。"""
     return not sys.stdin.isatty() or os.environ.get("CI", "").lower() == "true"
+
+
+def _flag_enabled(value):
+    """兼容接口状态标志的数字、字符串和布尔表示。"""
+    return value in (1, "1", True)
+
+
+def _prompt_captcha(image):
+    """将验证码保存在项目 Agent 目录并交给用户人工输入。"""
+    directory = Path(__file__).resolve().parent / "Agent" / "captcha"
+    suffix = ".jpg" if image.startswith(b"\xff\xd8") else ".gif" if image.startswith(b"GIF") else ".png"
+    try:
+        directory.mkdir(parents=True, exist_ok=True)
+        path = directory / (uuid.uuid4().hex + suffix)
+        path.write_bytes(image)
+    except OSError as exc:
+        raise LoginError("无法将验证码图片保存到项目 Agent/captcha 目录") from exc
+    print(f"验证码图片：{path}")
+    try:
+        if sys.platform == "win32":
+            os.startfile(str(path))
+        else:
+            webbrowser.open(path.as_uri())
+    except OSError:
+        print("无法自动打开图片，请手动打开上面的路径。")
+    answer = input("请输入图片验证码（回车刷新，输入 q 取消）: ").strip()
+    if answer.lower() == "q":
+        raise LoginError("已取消验证码输入")
+    return answer
 
 
 def _get_coordinates(args):
@@ -101,7 +133,10 @@ def _load_auth(args, config):
     if not username or not password:
         raise LoginError("账号或密码为空，无法继续")
     print("使用账号密码登录 ...")
-    token, casual, name, student_id = cas_login(username, password)
+    token, casual, name, student_id = cas_login(
+        username, password,
+        captcha_handler=None if _running_non_interactively() else _prompt_captcha,
+    )
     print(f"登录成功：{name}（学号 {student_id}）")
     return token, casual
 
@@ -130,11 +165,6 @@ def main():
                 save_config(config)
                 print(f"已保存 token / casual 到 {CONFIG_FILE}\n")
 
-        lng, lat = _get_coordinates(args)
-        center_lng, center_lat = to_gcj02(lng, lat, args.coord)
-        print(f"\n输入坐标: ({lng}, {lat}) [{args.coord}]")
-        print(f"转换坐标: ({center_lng:.10f}, {center_lat:.10f}) [GCJ-02]")
-
         client = CheckinClient(token, casual)
         print("\n[1/3] 查询打卡班次 ...")
         info = client.query_dkbc(args.dklb)
@@ -146,26 +176,42 @@ def main():
         print(f"  打卡班次: {dkbc}")
         print(f"  打卡时段: {data.get('dksjfw')}")
         print(f"  是否可打: {data.get('kdk')}  是否已打: {data.get('sfydk')}")
+        if _flag_enabled(data.get("sfmdk")):
+            print("  当前处于免打卡生效期，无需打卡。")
+            return 0
+        if _flag_enabled(data.get("sfydk")):
+            print("  今日已打卡，跳过重复提交。")
+            return 0
         if not dkbc:
             print("  未取到 dkbc，无法上报。")
             return 1
         if not data.get("kdk"):
-            print("  当前不在打卡时段内，无法打卡。")
+            print("  无法打卡：", data.get("bkyy") or "当前不在打卡时段内")
             return 1
 
-        saved_center = load_center(lng, lat, args.coord, args.dklb)
-        if saved_center:
-            center_lng, center_lat = saved_center
-            print(f"  已读取缓存判定中心: ({center_lng:.10f}, {center_lat:.10f})")
-        else:
-            print("  未找到匹配的判定中心，正在进行三点探测 ...")
-            center_lng, center_lat = estimate_center(client, center_lng, center_lat, args.dklb)
-            save_center(lng, lat, args.coord, args.dklb, center_lng, center_lat)
-            print(f"  已保存判定中心到 {CENTER_FILE}: ({center_lng:.10f}, {center_lat:.10f})")
+        lng, lat = _get_coordinates(args)
+        center_lng, center_lat = to_gcj02(lng, lat, args.coord)
+        print(f"\n输入坐标: ({lng}, {lat}) [{args.coord}]")
+        print(f"转换坐标: ({center_lng:.10f}, {center_lat:.10f}) [GCJ-02]")
 
-        report_lng, report_lat = random_point_within_radius(center_lng, center_lat, RANDOM_POINT_RADIUS_M)
-        print(f"中心 100 米范围内随机定位点:")
-        print(f"  ({report_lng:.10f}, {report_lat:.10f}) [GCJ-02]")
+        unlimited_location = _flag_enabled(data.get("bxwz"))
+        if unlimited_location:
+            report_lng, report_lat = center_lng, center_lat
+            print("  当前打卡不限位置，使用输入定位点，跳过中心探测。")
+        else:
+            saved_center = load_center(lng, lat, args.coord, args.dklb)
+            if saved_center:
+                center_lng, center_lat = saved_center
+                print(f"  已读取缓存判定中心: ({center_lng:.10f}, {center_lat:.10f})")
+            else:
+                print("  未找到匹配的判定中心，正在进行三点探测 ...")
+                center_lng, center_lat = estimate_center(client, center_lng, center_lat, args.dklb)
+                save_center(lng, lat, args.coord, args.dklb, center_lng, center_lat)
+                print(f"  已保存判定中心到 {CENTER_FILE}: ({center_lng:.10f}, {center_lat:.10f})")
+
+            report_lng, report_lat = random_point_within_radius(center_lng, center_lat, RANDOM_POINT_RADIUS_M)
+            print(f"中心 100 米范围内随机定位点:")
+            print(f"  ({report_lng:.10f}, {report_lat:.10f}) [GCJ-02]")
 
         if args.dkdz or os.environ.get("CHECKIN_DKDZ"):
             dkdz = (args.dkdz or os.environ.get("CHECKIN_DKDZ") or "").strip()
@@ -186,15 +232,18 @@ def main():
                 print("  ⚠️ 未识别到附近地点，将以空地点上报。")
 
         print("\n[2/3] 校验坐标范围 ...")
-        range_result = client.check_range(report_lng, report_lat, args.dklb)
-        if str(range_result.get("code")) in ("200",) and isinstance(range_result.get("data"), dict):
-            details = range_result["data"]
-            print(f"  是否在范围内: {details.get('canDk')}")
-            print(f"  距离: {details.get('pcMi')} 米  范围: {details.get('fwMi')} 米  楼栋: {details.get('yxMc')}")
-            if details.get("canDk") is False and not args.dry_run:
-                print("  提示：不在打卡范围内，上报可能失败，仍继续尝试...")
+        if unlimited_location:
+            print("  当前打卡不限位置，跳过范围校验。")
         else:
-            print("  范围校验返回异常：", range_result.get("message"))
+            range_result = client.check_range(report_lng, report_lat, args.dklb)
+            if str(range_result.get("code")) in ("200",) and isinstance(range_result.get("data"), dict):
+                details = range_result["data"]
+                print(f"  是否在范围内: {details.get('canDk')}")
+                print(f"  距离: {details.get('pcMi')} 米  范围: {details.get('fwMi')} 米  楼栋: {details.get('yxMc')}")
+                if details.get("canDk") is False and not args.dry_run:
+                    print("  提示：不在打卡范围内，上报可能失败，仍继续尝试...")
+            else:
+                print("  范围校验返回异常：", range_result.get("message"))
 
         if args.dry_run:
             print("\n[dry-run] 跳过真正上报。")
