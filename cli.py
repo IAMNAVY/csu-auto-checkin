@@ -5,6 +5,7 @@ import getpass
 import json
 import os
 import sys
+import time
 import uuid
 import webbrowser
 from pathlib import Path
@@ -249,8 +250,39 @@ def main():
             print("\n[dry-run] 跳过真正上报。")
             return 0
 
-        print("\n[3/3] 上报打卡 ...")
-        result = client.submit(report_lng, report_lat, dkbc, dkdz=dkdz)
+        print("\n[3/3] 刷新一次性 nonce 并上报打卡 ...")
+        ticket_info = client.query_dkbc(args.dklb)
+        if str(ticket_info.get("code")) != "200":
+            print("  ❌ 刷新打卡 nonce 失败：", ticket_info.get("message"))
+            return 1
+        ticket = ticket_info.get("data") or {}
+        if _flag_enabled(ticket.get("sfmdk")):
+            print("  当前处于免打卡生效期，无需打卡。")
+            return 0
+        if _flag_enabled(ticket.get("sfydk")):
+            print("  今日已打卡，无需重复上报。")
+            return 0
+        if not ticket.get("kdk"):
+            print("  ❌ 当前不可打卡：", ticket.get("bkyy") or "当前不在打卡时段内")
+            return 1
+        dk_nonce = ticket.get("dkNonce")
+        if not dk_nonce:
+            print("  ❌ 学校接口未下发 dkNonce，无法按新版协议上报。")
+            return 1
+        try:
+            server_offset_ms = int(ticket["fwqsj"]) - int(time.time() * 1000)
+        except (KeyError, TypeError, ValueError):
+            print("  ❌ 学校接口未返回有效的 fwqsj 服务器时间。")
+            return 1
+        dwsj = int(time.time() * 1000 + server_offset_ms)
+        result = client.submit(
+            report_lng,
+            report_lat,
+            ticket.get("dkbc") or dkbc,
+            dkdz=dkdz,
+            dk_nonce=dk_nonce,
+            dwsj=dwsj,
+        )
         if str(result.get("code")) in ("200",):
             print(f"  ✅ 打卡成功！地点：{dkdz}")
             return 0
