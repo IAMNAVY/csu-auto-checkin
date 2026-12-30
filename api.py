@@ -58,6 +58,24 @@ class CheckinClient:
         """校验坐标是否在打卡范围内。"""
         return self._post_des(QXJ_URL + "/qxj-padkglxx/jcqqwzsjsfndk", {"paramsData": {"jd": lng, "wd": lat, "dklb": dklb}})
 
-    def submit(self, lng, lat, dkbc, dkdz=""):
-        """上报打卡；dkdz 由实际定位点的逆地理编码得到。"""
-        return self._post_des(QXJ_URL + "/qxj-padkglxx/xspadk", {"jd": lng, "wd": lat, "dkbc": dkbc, "dkdz": dkdz})
+    def submit(self, lng, lat, dkbc, dkdz="", *, dk_nonce, dwsj, accuracy=30.0,
+               dwly="navigator", dksf="", dkcs="", wx_code=""):
+        """按当前 H5 前端协议上报打卡。
+
+        dkNonce 来自最近一次 queryKqDkbc；dwsj 是经 fwqsj 校时后的
+        定位毫秒时间戳。缺少这两个字段时服务器会要求“刷新页面后重新打卡”。
+        """
+        payload = {
+            "jd": lng,
+            "wd": lat,
+            "dkbc": dkbc,
+            "dkdz": dkdz,
+            "dksf": dksf,
+            "dkcs": dkcs,
+            "dkNonce": dk_nonce,
+            "accuracy": accuracy,
+            "dwsj": int(dwsj),
+            "dwly": dwly,
+            "wxCode": wx_code,
+        }
+        return self._post_des(QXJ_URL + "/qxj-padkglxx/xspadk", payload)
